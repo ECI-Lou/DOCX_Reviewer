@@ -126,7 +126,7 @@
 </div>
 <div>
 <label class="block text-sm font-medium mb-1" for="deepseekApiUrl">API URL (Optional)</label>
-<input class="mt-1 block w-full rounded-md border-border-light bg-background-light text-text-light shadow-sm focus:border-primary focus:ring-primary sm:text-sm" id="deepseekApiUrl" type="text" value="https://api.deepseek.com/chat/completions"/>
+<input class="mt-1 block w-full rounded-md border-border-light bg-background-light text-text-light shadow-sm focus:border-primary focus:ring-primary sm:text-sm" id="deepseekApiUrl" type="text" value="https://api.deepseek.com/v1"/>
 </div>
 </div>
 
@@ -230,12 +230,27 @@
 <div class="flex flex-col items-center justify-center py-8 text-center">
 <img alt="EC Innovations Icon" class="w-16 h-16 opacity-20 mb-4 grayscale" src="https://lh3.googleusercontent.com/aida-public/AB6AXuCJ9kBOfPJ7EXanP82uM7vX5jgGWABaU56rw37EZT69iGCt3q95J4iQuFcmICHlfMHjbOtP-cTf3xShPVQHsM0-eN0LTh65tXbrCXsz2__gdQkf7ffgK1Ghaqvqoyy-pJ5gsxN0vxm2vtRsbNA47klpQbaUlK3ykfSyBU3W4ic7nk4h5d6b2Q1luV7HgRTZ4O4bOD-Fh9Tyy5c1VCBEsYSoRtLrr5lPlBCCmL2jQ-CviyB1swwZ5uNMplPh-hJaCzqLbY6Bu49aITJu"/>
 <p class="text-text-light mb-2 max-w-xl" id="resultMessage">Upload source and target documents, then click Start Review.</p>
-<p class="text-sm text-text-muted-light mb-6" id="changedCount">No revisions yet.</p>
-<p class="text-sm text-primary mb-6 min-h-5" id="errorMessage"></p>
+<p class="text-sm text-text-muted-light mb-3" id="changedCount">No revisions yet.</p>
+<div class="w-full max-w-xl mb-3">
+<div class="flex justify-between text-xs text-text-muted-light mb-1">
+<span>Progress</span>
+<span id="progressText">0%</span>
+</div>
+<div class="h-2 w-full bg-background-light rounded-full overflow-hidden border border-border-light">
+<div class="h-full bg-primary transition-all duration-300" id="progressBar" style="width: 0%;"></div>
+</div>
+</div>
+<p class="text-sm text-primary mb-4 min-h-5" id="errorMessage"></p>
 <button class="bg-surface-light border border-border-light text-text-light font-medium py-2 px-6 rounded-md shadow-sm hover:bg-background-light transition-colors flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed" disabled id="downloadBtn" type="button">
 <span class="material-icons">download</span>
                         Download Revised Document
                     </button>
+<div class="mt-8 w-full max-w-2xl text-left">
+<h3 class="text-sm font-semibold mb-2">Recent Tasks</h3>
+<div class="space-y-2 text-xs text-text-muted-light" id="historyList">
+<p>No history yet.</p>
+</div>
+</div>
 </div>
 </div>
 </div>
@@ -282,11 +297,16 @@
     const resultMessage = document.getElementById("resultMessage");
     const errorMessage = document.getElementById("errorMessage");
     const changedCount = document.getElementById("changedCount");
+    const progressText = document.getElementById("progressText");
+    const progressBar = document.getElementById("progressBar");
+    const historyList = document.getElementById("historyList");
+
     const testJanBtn = document.getElementById("testJanBtn");
     const testJanSummary = document.getElementById("testJanSummary");
     const testJanDetails = document.getElementById("testJanDetails");
 
     let lastDownloadUrl = "";
+    let activeJobId = "";
 
     function setStatus(type, message) {
         if (type === "running") {
@@ -309,6 +329,12 @@
         if (message) {
             resultMessage.textContent = message;
         }
+    }
+
+    function setProgress(percent, label) {
+        const safePercent = Math.max(0, Math.min(100, Number(percent || 0)));
+        progressBar.style.width = safePercent.toFixed(1) + "%";
+        progressText.textContent = label || safePercent.toFixed(0) + "%";
     }
 
     function updateProviderUI() {
@@ -526,11 +552,147 @@
         }
     }
 
+    function formatElapsed(seconds) {
+        const value = Number(seconds || 0);
+        return value.toFixed(2) + "s";
+    }
+
+    function escapeHtml(value) {
+        return String(value || "")
+            .replaceAll("&", "&amp;")
+            .replaceAll("<", "&lt;")
+            .replaceAll(">", "&gt;")
+            .replaceAll('"', "&quot;")
+            .replaceAll("'", "&#39;");
+    }
+
+    function renderHistory(items) {
+        if (!items || items.length === 0) {
+            historyList.innerHTML = "<p>No history yet.</p>";
+            return;
+        }
+
+        const html = items.map(function (item) {
+            const status = (item.status || "").toUpperCase();
+            const targetName = escapeHtml(item.targetName || "target.docx");
+            const createdAt = escapeHtml(item.createdAt || "");
+            const tokens = Number(item.tokensConsumed || 0).toLocaleString();
+            const elapsed = formatElapsed(item.elapsedSeconds || 0);
+            const progress = Number(item.progressPercent || 0).toFixed(0) + "%";
+            const download = item.downloadUrl
+                ? `<a class="text-primary hover:underline" href="${apiBase + item.downloadUrl}">Download</a>`
+                : "";
+            return `
+                <div class="border border-border-light rounded p-2 bg-background-light">
+                    <div class="flex justify-between gap-2">
+                        <span class="font-medium text-text-light">${targetName}</span>
+                        <span>${status}</span>
+                    </div>
+                    <div class="mt-1">${createdAt}</div>
+                    <div class="mt-1">Tokens: ${tokens} | Time: ${elapsed} | Progress: ${progress}</div>
+                    <div class="mt-1">${download}</div>
+                </div>
+            `;
+        }).join("");
+
+        historyList.innerHTML = html;
+    }
+
+    async function loadHistory() {
+        try {
+            const response = await fetch(apiBase + "/api/history?limit=8");
+            if (!response.ok) {
+                return;
+            }
+            const payload = await response.json();
+            renderHistory(payload.items || []);
+        } catch (error) {
+            // ignore history polling errors in UI
+        }
+    }
+
+    function applyJobStatus(job) {
+        const status = job.status || "queued";
+        const message = job.message || "";
+        const progressPercent = Number(job.progressPercent || 0);
+        const current = Number(job.progressCurrent || 0);
+        const total = Number(job.progressTotal || 0);
+        const progressLabel = total > 0 ? `${progressPercent.toFixed(0)}% (${current}/${total})` : `${progressPercent.toFixed(0)}%`;
+
+        setProgress(progressPercent, progressLabel);
+
+        if (status === "completed") {
+            setStatus("success", message || "Review complete.");
+            tokenCount.textContent = Number(job.tokensConsumed || 0).toLocaleString() + " tokens consumed";
+            timeCount.textContent = formatElapsed(job.elapsedSeconds || 0) + " elapsed";
+            changedCount.textContent =
+                "Revised paragraphs: " +
+                Number(job.changedParagraphs || 0).toLocaleString() +
+                " / " +
+                Number(job.totalParagraphs || 0).toLocaleString();
+            errorMessage.textContent = "";
+            lastDownloadUrl = job.downloadUrl || "";
+            downloadBtn.disabled = !lastDownloadUrl;
+            return;
+        }
+
+        if (status === "failed") {
+            setStatus("error", "Review failed. Please check provider settings and retry.");
+            tokenCount.textContent = Number(job.tokensConsumed || 0).toLocaleString() + " tokens consumed";
+            timeCount.textContent = formatElapsed(job.elapsedSeconds || 0) + " elapsed";
+            errorMessage.textContent = job.error || "Unknown error";
+            downloadBtn.disabled = true;
+            return;
+        }
+
+        setStatus("running", message || "Review in progress...");
+        tokenCount.textContent = Number(job.tokensConsumed || 0).toLocaleString() + " tokens consumed";
+        timeCount.textContent = formatElapsed(job.elapsedSeconds || 0) + " elapsed";
+        changedCount.textContent = total > 0 ? `Processed paragraphs: ${current} / ${total}` : "Waiting for progress...";
+        downloadBtn.disabled = true;
+    }
+
+    async function pollJob(jobId) {
+        activeJobId = jobId;
+
+        while (activeJobId === jobId) {
+            try {
+                const response = await fetch(apiBase + "/api/review/" + jobId);
+                const payload = await response.json();
+                if (!response.ok) {
+                    throw new Error(payload.detail || ("HTTP " + response.status));
+                }
+
+                applyJobStatus(payload);
+
+                if (payload.status === "completed" || payload.status === "failed") {
+                    startReviewBtn.disabled = false;
+                    await loadHistory();
+                    activeJobId = "";
+                    return;
+                }
+            } catch (error) {
+                setStatus("error", "Failed to poll review status.");
+                errorMessage.textContent = error.message || String(error);
+                startReviewBtn.disabled = false;
+                activeJobId = "";
+                return;
+            }
+
+            await new Promise(function (resolve) {
+                setTimeout(resolve, 1000);
+            });
+        }
+    }
+
     async function startReview() {
         errorMessage.textContent = "";
         changedCount.textContent = "";
         downloadBtn.disabled = true;
         lastDownloadUrl = "";
+        setProgress(0, "0%");
+        tokenCount.textContent = "0 tokens consumed";
+        timeCount.textContent = "0.00s elapsed";
 
         let formData;
         try {
@@ -542,8 +704,8 @@
         }
 
         startReviewBtn.disabled = true;
+        setStatus("running", "Review job queued...");
         timeCount.textContent = "Running...";
-        setStatus("running", "Review in progress. Please wait...");
 
         try {
             const response = await fetch(apiBase + "/api/review", {
@@ -551,42 +713,22 @@
                 body: formData,
             });
 
-            let payload = {};
-            try {
-                payload = await response.json();
-            } catch (jsonError) {
-                payload = {};
-            }
-
+            const payload = await response.json();
             if (!response.ok) {
-                const detail = payload.detail || payload.error || ("HTTP " + response.status);
-                throw new Error(detail);
+                throw new Error(payload.detail || payload.error || ("HTTP " + response.status));
             }
 
-            const tokens = Number(payload.tokensConsumed || 0);
-            tokenCount.textContent = tokens.toLocaleString() + " tokens consumed";
-
-            const elapsedSeconds = Number(payload.elapsedSeconds || 0);
-            timeCount.textContent = elapsedSeconds.toFixed(2) + "s elapsed";
-
-            changedCount.textContent =
-                "Revised paragraphs: " +
-                Number(payload.changedParagraphs || 0).toLocaleString() +
-                " / " +
-                Number(payload.totalParagraphs || 0).toLocaleString();
-
-            setStatus("success", "Review complete. You can download the revised document with tracked changes.");
-
-            lastDownloadUrl = payload.downloadUrl || "";
-            if (lastDownloadUrl) {
-                downloadBtn.disabled = false;
+            const jobId = payload.jobId;
+            if (!jobId) {
+                throw new Error("Missing jobId from server response.");
             }
+
+            await pollJob(jobId);
         } catch (error) {
             setStatus("error", "Review failed. Please check provider settings and retry.");
             errorMessage.textContent = error.message || String(error);
             tokenCount.textContent = "0 tokens consumed";
             timeCount.textContent = "0.00s elapsed";
-        } finally {
             startReviewBtn.disabled = false;
         }
     }
@@ -610,7 +752,9 @@
     updateProviderUI();
     updateLocalModeUI();
     updateOpenRouterModeUI();
+    loadHistory();
 })();
 </script>
 </body>
 </html>
+

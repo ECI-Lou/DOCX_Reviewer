@@ -7,6 +7,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 from xml.etree import ElementTree as ET
 
 from .providers import ProviderRequest, call_model
@@ -45,6 +46,7 @@ def review_translation_document(
     role_prompt: str,
     format_prompt: str,
     reviewer: str = "AI Reviewer",
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> ReviewResult:
     source_paragraphs = extract_docx_paragraphs(source_docx)
     target_paragraphs = extract_docx_paragraphs(target_docx)
@@ -57,10 +59,18 @@ def review_translation_document(
 
     revised_paragraphs: list[str] = []
     total_tokens = 0
+    total = len(target_paragraphs)
+    processed = 0
+
+    if progress_callback is not None:
+        progress_callback(0, total)
 
     for index, target_text in enumerate(target_paragraphs):
         if not target_text.strip():
             revised_paragraphs.append(target_text)
+            processed += 1
+            if progress_callback is not None:
+                progress_callback(processed, total)
             continue
 
         source_text = source_paragraphs[index] if index < len(source_paragraphs) else ""
@@ -68,6 +78,10 @@ def review_translation_document(
         revised_text, usage = call_model(provider_config, role_prompt, user_prompt)
         revised_paragraphs.append(_sanitize_revision_output(revised_text, fallback=target_text))
         total_tokens += max(0, usage)
+
+        processed += 1
+        if progress_callback is not None:
+            progress_callback(processed, total)
 
     changed_paragraphs = apply_tracked_changes(target_docx, revised_paragraphs, output_docx, reviewer=reviewer)
 

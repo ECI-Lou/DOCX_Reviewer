@@ -205,15 +205,20 @@ def _build_jan_candidate_endpoints(api_url: str) -> list[str]:
     candidates: list[str] = []
     for base in bases:
         lower = base.lower()
-        if lower.endswith("/chat/completions"):
-            candidates.append(base)
-            continue
         if lower.endswith("/v1/chat/completions"):
+            root = base[: -len("/v1/chat/completions")]
             candidates.append(base)
+            candidates.append(f"{root}/chat/completions")
+            continue
+        if lower.endswith("/chat/completions"):
+            root = base[: -len("/chat/completions")]
+            candidates.append(base)
+            candidates.append(f"{root}/v1/chat/completions")
             continue
         if lower.endswith("/v1"):
+            root = base[: -len("/v1")]
             candidates.append(f"{base}/chat/completions")
-            candidates.append(f"{base[:-3]}/chat/completions")
+            candidates.append(f"{root}/chat/completions")
             continue
         candidates.append(f"{base}/v1/chat/completions")
         candidates.append(f"{base}/chat/completions")
@@ -371,14 +376,21 @@ def _call_deepseek(config: ProviderRequest, system_prompt: str, user_prompt: str
 def _build_deepseek_candidate_endpoints(api_url: str) -> list[str]:
     raw = (api_url or "").strip().rstrip("/")
     if not raw:
-        return ["https://api.deepseek.com/chat/completions", "https://api.deepseek.com/v1/chat/completions"]
+        return ["https://api.deepseek.com/v1/chat/completions", "https://api.deepseek.com/chat/completions"]
 
     lower = raw.lower()
-    if lower.endswith("/chat/completions") or lower.endswith("/v1/chat/completions"):
-        return [raw]
+    if lower.endswith("/v1/chat/completions"):
+        root = raw[: -len("/v1/chat/completions")]
+        return _unique([raw, f"{root}/chat/completions"])
+    if lower.endswith("/chat/completions"):
+        root = raw[: -len("/chat/completions")]
+        return _unique([raw, f"{root}/v1/chat/completions"])
     if lower.endswith("/v1"):
-        return _unique([f"{raw}/chat/completions", f"{raw[:-3]}/chat/completions"])
-    return _unique([f"{raw}/chat/completions", f"{raw}/v1/chat/completions"])
+        root = raw[: -len("/v1")]
+        return _unique([f"{raw}/chat/completions", f"{root}/chat/completions"])
+    return _unique([f"{raw}/v1/chat/completions", f"{raw}/chat/completions"])
+
+
 def _call_openrouter(config: ProviderRequest, system_prompt: str, user_prompt: str) -> tuple[str, int]:
     api_key = config.api_key.strip()
     if not api_key:
