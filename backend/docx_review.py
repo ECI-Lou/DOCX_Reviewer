@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import difflib
+import math
 import re
 import zipfile
 from dataclasses import dataclass
@@ -17,6 +18,8 @@ XML_NS = "http://www.w3.org/XML/1998/namespace"
 NS = {"w": W_NS}
 
 TOKEN_PATTERN = re.compile(r"\s+|[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[A-Za-z0-9]+(?:[._'\-][A-Za-z0-9]+)*|.")
+ANCHOR_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9]{2,}")
+NUMBER_TOKEN_PATTERN = re.compile(r"\d+(?:[.,:/-]\d+)*")
 
 ET.register_namespace("w", W_NS)
 
@@ -38,6 +41,12 @@ class ReviewResult:
     total_paragraphs: int
 
 
+@dataclass(slots=True)
+class _ParagraphItem:
+    original_index: int
+    text: str
+
+
 def review_translation_document(
     source_docx: Path,
     target_docx: Path,
@@ -57,10 +66,16 @@ def review_translation_document(
     role_prompt = (role_prompt or "").strip() or DEFAULT_ROLE_PROMPT
     format_prompt = (format_prompt or "").strip() or DEFAULT_FORMAT_PROMPT
 
+    # Minimal paragraph alignment layer:
+    # - normal 1:1 mapping
+    # - split-aware 1:2 mapping (one source -> two consecutive target paragraphs)
+    aligned_target_to_source = _build_min_alignment_map(source_paragraphs, target_paragraphs)
+
     revised_paragraphs: list[str] = []
     total_tokens = 0
     total = len(target_paragraphs)
     processed = 0
+    last_source_index = 0 if source_paragraphs else None
 
     if progress_callback is not None:
         progress_callback(0, total)
@@ -73,7 +88,19 @@ def review_translation_document(
                 progress_callback(processed, total)
             continue
 
-        source_text = source_paragraphs[index] if index < len(source_paragraphs) else ""
+        mapped_source_index = aligned_target_to_source.get(index)
+        if mapped_source_index is None:
+            if index < len(source_paragraphs):
+                mapped_source_index = index
+            else:
+                mapped_source_index = last_source_index
+        else:
+            last_source_index = mapped_source_index
+
+        source_text = ""
+        if mapped_source_index is not None and 0 <= mapped_source_index < len(source_paragraphs):
+            source_text = source_paragraphs[mapped_source_index]
+
         user_prompt = _build_paragraph_prompt(format_prompt, source_text, target_text, index + 1)
         revised_text, usage = call_model(provider_config, role_prompt, user_prompt)
         revised_paragraphs.append(_sanitize_revision_output(revised_text, fallback=target_text))
@@ -329,6 +356,155 @@ def _enable_track_revisions(settings_xml: bytes) -> bytes:
     if root.find("w:trackRevisions", NS) is None:
         root.append(ET.Element(_qn("w:trackRevisions")))
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _build_min_alignment_map(source_paragraphs: list[str], target_paragraphs: list[str]) -> dict[int, int]:
+    source_items = [_ParagraphItem(i, text.strip()) for i, text in enumerate(source_paragraphs) if text.strip()]
+    target_items = [_ParagraphItem(i, text.strip()) for i, text in enumerate(target_paragraphs) if text.strip()]
+
+    if not source_items or not target_items:
+        return {}
+
+    operations = _align_with_min_strategy(source_items, target_items)
+    target_to_source: dict[int, int] = {}
+    last_source_original = source_items[0].original_index
+
+    for op, source_idx_group, target_idx_group in operations:
+        if op in {"1:1", "1:2"} and source_idx_group:
+            source_original_index = source_items[source_idx_group[0]].original_index
+            last_source_original = source_original_index
+            for target_idx in target_idx_group:
+                target_original_index = target_items[target_idx].original_index
+                target_to_source[target_original_index] = source_original_index
+            continue
+
+        if op == "0:1":
+            for target_idx in target_idx_group:
+                target_original_index = target_items[target_idx].original_index
+                target_to_source[target_original_index] = last_source_original
+
+    # Defensive fill for any unmapped non-empty target paragraphs.
+    for item in target_items:
+        target_to_source.setdefault(item.original_index, last_source_original)
+
+    return target_to_source
+
+
+def _align_with_min_strategy(
+    source_items: list[_ParagraphItem],
+    target_items: list[_ParagraphItem],
+) -> list[tuple[str, tuple[int, ...], tuple[int, ...]]]:
+    source_count = len(source_items)
+    target_count = len(target_items)
+    if source_count == 0 or target_count == 0:
+        return []
+
+    source_total_chars = max(1, sum(len(item.text) for item in source_items))
+    target_total_chars = max(1, sum(len(item.text) for item in target_items))
+    length_ratio = target_total_chars / source_total_chars
+
+    inf = float("inf")
+    dp = [[inf] * (target_count + 1) for _ in range(source_count + 1)]
+    prev: list[list[tuple[int, int, str, int, int] | None]] = [
+        [None] * (target_count + 1) for _ in range(source_count + 1)
+    ]
+    dp[0][0] = 0.0
+
+    def relax(
+        from_i: int,
+        from_j: int,
+        to_i: int,
+        to_j: int,
+        op: str,
+        source_span: int,
+        target_span: int,
+        cost_delta: float,
+    ) -> None:
+        candidate = dp[from_i][from_j] + cost_delta
+        if candidate < dp[to_i][to_j]:
+            dp[to_i][to_j] = candidate
+            prev[to_i][to_j] = (from_i, from_j, op, source_span, target_span)
+
+    for i in range(source_count + 1):
+        for j in range(target_count + 1):
+            if not math.isfinite(dp[i][j]):
+                continue
+
+            if i < source_count and j < target_count:
+                s_text = source_items[i].text
+                t_text = target_items[j].text
+                cost_11 = 1.0 - _cross_lingual_similarity(s_text, t_text, length_ratio)
+                relax(i, j, i + 1, j + 1, "1:1", 1, 1, cost_11)
+
+            if i < source_count and j + 1 < target_count:
+                s_text = source_items[i].text
+                t_join = f"{target_items[j].text} {target_items[j + 1].text}".strip()
+                cost_12 = 1.0 - _cross_lingual_similarity(s_text, t_join, length_ratio) + 0.03
+                relax(i, j, i + 1, j + 2, "1:2", 1, 2, cost_12)
+
+            if i < source_count:
+                relax(i, j, i + 1, j, "1:0", 1, 0, 0.68)
+            if j < target_count:
+                relax(i, j, i, j + 1, "0:1", 0, 1, 0.72)
+
+    if not math.isfinite(dp[source_count][target_count]):
+        # Should not happen with skip penalties enabled, but keep a safe fallback.
+        ops: list[tuple[str, tuple[int, ...], tuple[int, ...]]] = []
+        i = 0
+        j = 0
+        while i < source_count and j < target_count:
+            ops.append(("1:1", (i,), (j,)))
+            i += 1
+            j += 1
+        while j < target_count:
+            ops.append(("0:1", tuple(), (j,)))
+            j += 1
+        return ops
+
+    operations: list[tuple[str, tuple[int, ...], tuple[int, ...]]] = []
+    i = source_count
+    j = target_count
+    while i > 0 or j > 0:
+        step = prev[i][j]
+        if step is None:
+            break
+        from_i, from_j, op, source_span, target_span = step
+        source_indices = tuple(range(from_i, from_i + source_span))
+        target_indices = tuple(range(from_j, from_j + target_span))
+        operations.append((op, source_indices, target_indices))
+        i, j = from_i, from_j
+
+    operations.reverse()
+    return operations
+
+
+def _cross_lingual_similarity(source_text: str, target_text: str, length_ratio: float) -> float:
+    source_len = len(source_text)
+    target_len = len(target_text)
+    expected_target_len = max(1.0, source_len * max(0.1, length_ratio))
+    length_score = 1.0 - min(1.0, abs(target_len - expected_target_len) / (expected_target_len + 8.0))
+
+    source_anchors = set(token.lower() for token in ANCHOR_TOKEN_PATTERN.findall(source_text))
+    target_anchors = set(token.lower() for token in ANCHOR_TOKEN_PATTERN.findall(target_text))
+    anchor_score = _jaccard_or_neutral(source_anchors, target_anchors)
+
+    source_numbers = set(NUMBER_TOKEN_PATTERN.findall(source_text))
+    target_numbers = set(NUMBER_TOKEN_PATTERN.findall(target_text))
+    number_score = _jaccard_or_neutral(source_numbers, target_numbers)
+
+    score = 0.72 * length_score + 0.20 * anchor_score + 0.08 * number_score
+    return max(0.0, min(1.0, score))
+
+
+def _jaccard_or_neutral(left: set[str], right: set[str]) -> float:
+    if not left and not right:
+        return 0.5
+    if not left or not right:
+        return 0.0
+    union = left | right
+    if not union:
+        return 0.0
+    return len(left & right) / len(union)
 
 
 def _build_paragraph_prompt(format_prompt: str, source_text: str, target_text: str, paragraph_number: int) -> str:
