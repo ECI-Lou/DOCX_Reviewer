@@ -335,6 +335,7 @@
     let lastDownloadUrl = "";
     let activeJobId = "";
     const SETTINGS_STORAGE_KEY = "aiReviewerPortalSettingsV2";
+    const ACTIVE_JOB_STORAGE_KEY = "aiReviewerPortalActiveJobV1";
     const SETTINGS_FIELD_IDS = [
         "provider",
         "localMode",
@@ -367,6 +368,26 @@
             return parsed && typeof parsed === "object" ? parsed : null;
         } catch (error) {
             return null;
+        }
+    }
+
+    function saveActiveJob(jobId) {
+        try {
+            if (jobId) {
+                window.sessionStorage.setItem(ACTIVE_JOB_STORAGE_KEY, jobId);
+            } else {
+                window.sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY);
+            }
+        } catch (error) {
+            // ignore session persistence failures
+        }
+    }
+
+    function readActiveJob() {
+        try {
+            return window.sessionStorage.getItem(ACTIVE_JOB_STORAGE_KEY) || "";
+        } catch (error) {
+            return "";
         }
     }
 
@@ -848,6 +869,7 @@
 
     async function pollJob(jobId) {
         activeJobId = jobId;
+        saveActiveJob(jobId);
 
         while (activeJobId === jobId) {
             try {
@@ -863,6 +885,7 @@
                     startReviewBtn.disabled = false;
                     await loadHistory();
                     activeJobId = "";
+                    saveActiveJob("");
                     setCancelState({ status: payload.status, jobId: "" });
                     return;
                 }
@@ -922,6 +945,7 @@
 
             activeJobId = jobId;
             setCancelState({ status: "queued", jobId: jobId, cancelRequested: false });
+            saveActiveJob(jobId);
             await pollJob(jobId);
         } catch (error) {
             setStatus("error", "Review failed. Please check provider settings and retry.");
@@ -954,6 +978,36 @@
             cancelReviewBtn.disabled = false;
             cancelHint.textContent = "";
             errorMessage.textContent = error.message || String(error);
+        }
+    }
+
+    async function restoreActiveJob() {
+        const savedJobId = readActiveJob();
+        if (!savedJobId) {
+            return;
+        }
+
+        try {
+            const response = await fetch(apiBase + "/api/review/" + savedJobId);
+            const payload = await response.json();
+            if (!response.ok) {
+                saveActiveJob("");
+                return;
+            }
+
+            if (payload.status === "queued" || payload.status === "running") {
+                activeJobId = savedJobId;
+                startReviewBtn.disabled = true;
+                setStatus("running", "Recovered active review job after page reload.");
+                applyJobStatus(payload);
+                await pollJob(savedJobId);
+                return;
+            }
+
+            applyJobStatus(payload);
+            saveActiveJob("");
+        } catch (error) {
+            // Keep session state so a later refresh can try again.
         }
     }
 
@@ -991,6 +1045,7 @@
     setCancelState({ status: "idle", jobId: "" });
     saveSettings();
     loadHistory();
+    restoreActiveJob();
 })();
 </script>
 </body>
