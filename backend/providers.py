@@ -172,6 +172,14 @@ def _call_jan(config: ProviderRequest, system_prompt: str, user_prompt: str) -> 
             )
         except ProviderError as exc:
             detail = str(exc)
+            if _is_invalid_host_header_error(detail):
+                raise ProviderError(
+                    "Jan rejected the request with 'Invalid host header'. "
+                    "This is a Jan Trusted Hosts configuration issue, not an API key issue. "
+                    "Add the LAN host/IP used by the client or backend, for example "
+                    "'192.168.17.188', to Jan's Trusted Hosts and restart Jan API Server. "
+                    f"Endpoint: {endpoint}. Detail: {detail}"
+                ) from exc
             if "returned 401" in detail or "returned 403" in detail:
                 raise ProviderError(
                     "Jan authentication failed. Check API key in Portal and Jan settings. "
@@ -243,6 +251,13 @@ def _build_jan_model_probe_urls(api_url: str) -> list[str]:
 
 
 def _jan_debug_suggestion(chat_tests: list[dict[str, Any]], model_tests: list[dict[str, Any]]) -> str:
+    bodies = [str(row.get("body") or "") for row in chat_tests + model_tests]
+    if any(_is_invalid_host_header_error(body) for body in bodies):
+        return (
+            "Jan is rejecting the request because the Host header is not trusted. "
+            "Add the LAN host/IP you are using, for example 192.168.17.188, to Jan's Trusted Hosts "
+            "and restart Jan API Server. This is separate from API key auth."
+        )
     statuses = [row.get("statusCode") for row in chat_tests if row.get("statusCode") is not None]
     if any(status in (401, 403) for status in statuses):
         return "Jan API key/auth failed (401/403). Check API key consistency between Portal and Jan."
@@ -524,3 +539,7 @@ def _unique(items: list[str]) -> list[str]:
             seen.add(item)
             result.append(item)
     return result
+
+
+def _is_invalid_host_header_error(value: str) -> bool:
+    return "invalid host header" in (value or "").strip().lower()
