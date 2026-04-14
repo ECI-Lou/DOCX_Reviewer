@@ -156,6 +156,14 @@
 <button class="w-full px-3 py-2 rounded-md border border-border-light bg-background-light text-sm font-medium hover:border-primary hover:text-primary transition-colors disabled:opacity-50 disabled:cursor-not-allowed" id="testJanBtn" type="button">Test Jan Connection</button>
 <p class="text-xs text-text-muted-light mt-2 min-h-4" id="testJanSummary"></p>
 <pre class="mt-2 text-xs bg-background-light border border-border-light rounded p-2 max-h-40 overflow-auto whitespace-pre-wrap break-all hidden" id="testJanDetails"></pre>
+<div class="mt-3 flex items-center justify-between gap-3">
+<label class="flex items-center gap-2 text-xs text-text-muted-light select-none">
+<input class="rounded border-border-light text-primary focus:ring-primary" id="rememberSecrets" type="checkbox"/>
+<span>Remember API keys on this device</span>
+</label>
+<button class="px-2 py-1 text-xs rounded border border-border-light bg-background-light hover:border-primary hover:text-primary transition-colors" id="resetSavedConfigBtn" type="button">Reset saved settings</button>
+</div>
+<p class="text-[11px] text-text-muted-light mt-2">Provider settings and prompts are saved in this browser. API keys are saved only when the checkbox above is enabled.</p>
 </div>
 </div>
 
@@ -309,9 +317,147 @@
     const testJanBtn = document.getElementById("testJanBtn");
     const testJanSummary = document.getElementById("testJanSummary");
     const testJanDetails = document.getElementById("testJanDetails");
+    const rememberSecretsCheckbox = document.getElementById("rememberSecrets");
+    const resetSavedConfigBtn = document.getElementById("resetSavedConfigBtn");
 
     let lastDownloadUrl = "";
     let activeJobId = "";
+    const SETTINGS_STORAGE_KEY = "aiReviewerPortalSettingsV2";
+    const SETTINGS_FIELD_IDS = [
+        "provider",
+        "localMode",
+        "apiUrl",
+        "modelId",
+        "geminiModel",
+        "geminiApiUrl",
+        "deepseekModel",
+        "deepseekApiUrl",
+        "openrouterMode",
+        "openrouterModelId",
+        "openrouterApiUrl",
+        "rolePrompt",
+        "formatPrompt",
+    ];
+    const SECRET_FIELD_IDS = [
+        "apiKey",
+        "geminiApiKey",
+        "deepseekApiKey",
+        "openrouterApiKey",
+    ];
+
+    function readStoredSettings() {
+        try {
+            const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+            if (!raw) {
+                return null;
+            }
+            const parsed = JSON.parse(raw);
+            return parsed && typeof parsed === "object" ? parsed : null;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function saveSettings() {
+        const payload = {
+            values: {},
+            rememberSecrets: !!rememberSecretsCheckbox.checked,
+            secrets: {},
+        };
+
+        SETTINGS_FIELD_IDS.forEach(function (id) {
+            const element = document.getElementById(id);
+            if (!element) {
+                return;
+            }
+            payload.values[id] = element.value || "";
+        });
+
+        if (payload.rememberSecrets) {
+            SECRET_FIELD_IDS.forEach(function (id) {
+                const element = document.getElementById(id);
+                if (!element) {
+                    return;
+                }
+                payload.secrets[id] = element.value || "";
+            });
+        }
+
+        try {
+            window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(payload));
+        } catch (error) {
+            // ignore local persistence failures
+        }
+    }
+
+    function clearSavedSettings() {
+        try {
+            window.localStorage.removeItem(SETTINGS_STORAGE_KEY);
+        } catch (error) {
+            // ignore local persistence failures
+        }
+    }
+
+    function loadSavedSettings() {
+        const saved = readStoredSettings();
+        if (!saved) {
+            return;
+        }
+
+        const values = saved.values && typeof saved.values === "object" ? saved.values : {};
+        SETTINGS_FIELD_IDS.forEach(function (id) {
+            if (!Object.prototype.hasOwnProperty.call(values, id)) {
+                return;
+            }
+            const element = document.getElementById(id);
+            if (!element) {
+                return;
+            }
+            element.value = values[id] || "";
+        });
+
+        rememberSecretsCheckbox.checked = !!saved.rememberSecrets;
+        if (saved.rememberSecrets && saved.secrets && typeof saved.secrets === "object") {
+            SECRET_FIELD_IDS.forEach(function (id) {
+                if (!Object.prototype.hasOwnProperty.call(saved.secrets, id)) {
+                    return;
+                }
+                const element = document.getElementById(id);
+                if (!element) {
+                    return;
+                }
+                element.value = saved.secrets[id] || "";
+            });
+        }
+    }
+
+    function resetSavedSettings() {
+        clearSavedSettings();
+        rememberSecretsCheckbox.checked = false;
+        testJanSummary.textContent = "Saved settings cleared for this browser. Current form values are unchanged.";
+        testJanDetails.textContent = "";
+        testJanDetails.classList.add("hidden");
+    }
+
+    function attachSettingsPersistence() {
+        SETTINGS_FIELD_IDS.concat(SECRET_FIELD_IDS).forEach(function (id) {
+            const element = document.getElementById(id);
+            if (!element) {
+                return;
+            }
+            const eventName = element.tagName === "SELECT" ? "change" : "input";
+            element.addEventListener(eventName, saveSettings);
+            if (eventName !== "change") {
+                element.addEventListener("change", saveSettings);
+            }
+        });
+
+        rememberSecretsCheckbox.addEventListener("change", function () {
+            saveSettings();
+        });
+
+        resetSavedConfigBtn.addEventListener("click", resetSavedSettings);
+    }
 
     function setStatus(type, message) {
         if (type === "running") {
@@ -738,9 +884,18 @@
         }
     }
 
-    providerSelect.addEventListener("change", updateProviderUI);
-    localMode.addEventListener("change", updateLocalModeUI);
-    openrouterMode.addEventListener("change", updateOpenRouterModeUI);
+    providerSelect.addEventListener("change", function () {
+        updateProviderUI();
+        saveSettings();
+    });
+    localMode.addEventListener("change", function () {
+        updateLocalModeUI();
+        saveSettings();
+    });
+    openrouterMode.addEventListener("change", function () {
+        updateOpenRouterModeUI();
+        saveSettings();
+    });
     startReviewBtn.addEventListener("click", startReview);
     testJanBtn.addEventListener("click", testJanConnection);
 
@@ -754,9 +909,12 @@
     attachDropzone(sourceDropzone, sourceInput, sourceBrowse, sourceFileName);
     attachDropzone(targetDropzone, targetInput, targetBrowse, targetFileName);
 
+    loadSavedSettings();
+    attachSettingsPersistence();
     updateProviderUI();
     updateLocalModeUI();
     updateOpenRouterModeUI();
+    saveSettings();
     loadHistory();
 })();
 </script>
