@@ -41,7 +41,10 @@ AI Reviewer Portal 是一个本地运行的翻译审校 Web 应用。它接收 s
 
 - 支持多种 provider：Local、Gemini、OpenRouter、DeepSeek
 - 支持自定义 `Role Prompt` 和 `Format Prompt`
-- 异步任务执行，前端显示进度、token、耗时和最近任务
+- 浏览器端自动记忆 provider 配置和提示词
+- 支持按设备选择是否保存 API key
+- 异步任务执行，前端显示进度、token、耗时、取消状态和最近任务
+- 页面刷新后可恢复当前进行中的任务状态
 - 生成 Word 原生插入/删除修订
 - 混合 diff 粒度，让修订痕迹更易读
 - 内置最小对齐策略，改善简单的段落拆分场景
@@ -90,6 +93,11 @@ python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 
 - 在 Windows 下，手工测试时通常不带 `--reload` 会更稳定。
 - 如果你切换了 git branch，建议重启后端，确保当前运行的是对应分支的代码。
+- 如果要给局域网其他同事访问，请绑定 `0.0.0.0` 并放通对应端口，例如：
+
+```bash
+python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000
+```
 
 <p align="right">(<a href="#ai-reviewer-portal">返回顶部</a>)</p>
 
@@ -98,20 +106,25 @@ python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 1. 在左侧选择 provider
 2. 配置 model、base URL 和 API key
 3. 按需修改 `Role Prompt` 和 `Format Prompt`
-4. 上传 source 和 target `.docx`
-5. 点击 `Start Review`
-6. 在页面中查看：
+4. 浏览器会自动恢复上一次保存的非敏感配置；只有勾选 `Remember API keys on this device` 时才会保存 API key
+5. 上传 source 和 target `.docx`
+6. 点击 `Start Review`
+7. 在页面中查看：
    - progress
    - token usage
    - elapsed time
+   - cancellation state
    - recent tasks
-7. 下载 revised target document
-8. 在 Microsoft Word 中逐条确认修订
+8. 如有需要，可点击 `Cancel Review`。取消是协作式的，会在当前 provider 请求完成后生效
+9. 如果任务执行中刷新页面，前端会恢复该任务并继续轮询状态
+10. 下载 revised target document
+11. 在 Microsoft Word 中逐条确认修订
 
 Provider 说明：
 
 - Local / Ollama：通常使用 `http://localhost:11434/api/generate`
 - Local / Jan：通常填写 Jan 的 base URL，例如 `http://127.0.0.1:1927`
+- `Test Jan Connection` 只会在 `Local Model` + `Jan API Server` 组合下显示
 - DeepSeek：推荐使用类似 `https://api.deepseek.com/v1` 的 base URL
 - OpenRouter：支持 `Auto Best` 或自定义 model ID
 
@@ -159,7 +172,11 @@ Provider 说明：
 
 ### `GET /api/review/{job_id}`
 
-返回任务状态、进度、token、耗时、结果元数据，以及失败时的错误信息。
+返回任务状态、进度、token、耗时、取消状态、结果元数据，以及失败时的错误信息。
+
+### `POST /api/review/{job_id}/cancel`
+
+请求取消一个进行中的审校任务。取消采用协作式处理：后端会等待当前正在执行的 provider 调用结束后再停止任务。
 
 ### `GET /api/history`
 
@@ -206,6 +223,9 @@ Provider 说明：
 - 历史记录当前只保存在内存中，重启后端会丢失
 - 生成文件会保留在 `runs/` 目录下
 - diff 采用混合粒度，尽量提升 Word 中修订显示的可读性
+- 前端配置和提示词保存在 `localStorage`
+- 页面刷新后的进行中任务恢复使用 `sessionStorage`
+- 取消采用协作式而不是强制中断，以降低 provider/session 状态损坏风险
 
 <p align="right">(<a href="#ai-reviewer-portal">返回顶部</a>)</p>
 
@@ -218,8 +238,18 @@ Provider 说明：
 优先检查：
 
 - Jan URL 是否填写为服务根地址，例如 `http://127.0.0.1:1927`
-- Jan 内部模型 session 的 base URL 是否应为 `/v1`，而不是 `/v1/chat/completions`
+- `GET /models` 能通，不代表 `POST /chat/completions` 一定能通；Jan 的内部 model session 仍可能异常
+- portal 内置的 `Test Jan Connection` 会区分 host header、鉴权、endpoint 路径和 Jan 内部 502 等问题
 - 是否使用了 portal 内置的 `Test Jan Connection`
+
+### Jan 返回 `Invalid host header`
+
+这通常是 Jan 的 `Trusted Hosts` 配置问题，不是 API key 问题。
+
+检查：
+
+- 把客户端实际访问时使用的 LAN IP 或主机名，例如 `192.168.17.188`，加入 Jan 的 `Trusted Hosts`
+- 修改后重启 Jan API Server
 
 ### DeepSeek 或其他 OpenAI-compatible provider 调用失败
 
@@ -237,6 +267,14 @@ Provider 说明：
 - 后端是否在运行
 - 是否有残留 `python` 进程占用了端口
 - 切换 branch 后是否已经重启服务
+
+### 局域网其他设备无法访问 portal
+
+检查：
+
+- Uvicorn 是否绑定到了 `0.0.0.0` 或实际 LAN IP，而不是 `127.0.0.1`
+- Windows 防火墙是否放通了对应端口
+- 客户端访问时是否使用了本机 LAN IP，而不是 `127.0.0.1`
 
 <p align="right">(<a href="#ai-reviewer-portal">返回顶部</a>)</p>
 
