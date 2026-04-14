@@ -41,6 +41,10 @@ class ReviewResult:
     total_paragraphs: int
 
 
+class ReviewCancelled(RuntimeError):
+    """Raised when a review job is cancelled by the user."""
+
+
 @dataclass(slots=True)
 class _ParagraphItem:
     original_index: int
@@ -56,6 +60,7 @@ def review_translation_document(
     format_prompt: str,
     reviewer: str = "AI Reviewer",
     progress_callback: Callable[[int, int], None] | None = None,
+    cancel_callback: Callable[[], bool] | None = None,
 ) -> ReviewResult:
     source_paragraphs = extract_docx_paragraphs(source_docx)
     target_paragraphs = extract_docx_paragraphs(target_docx)
@@ -81,6 +86,9 @@ def review_translation_document(
         progress_callback(0, total)
 
     for index, target_text in enumerate(target_paragraphs):
+        if cancel_callback is not None and cancel_callback():
+            raise ReviewCancelled("Review cancelled by user.")
+
         if not target_text.strip():
             revised_paragraphs.append(target_text)
             processed += 1
@@ -109,6 +117,9 @@ def review_translation_document(
         processed += 1
         if progress_callback is not None:
             progress_callback(processed, total)
+
+    if cancel_callback is not None and cancel_callback():
+        raise ReviewCancelled("Review cancelled by user.")
 
     changed_paragraphs = apply_tracked_changes(target_docx, revised_paragraphs, output_docx, reviewer=reviewer)
 

@@ -14,7 +14,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from .docx_review import review_translation_document
+from .docx_review import ReviewCancelled, review_translation_document
 from .providers import ProviderError, ProviderRequest, debug_jan_connection
 
 WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
@@ -47,6 +47,7 @@ class JobRecord:
     total_paragraphs: int = 0
     elapsed_ms: int = 0
     error: str = ""
+    cancel_requested: bool = False
 
     def to_public(self) -> dict[str, Any]:
         payload = {
@@ -67,6 +68,7 @@ class JobRecord:
             "elapsedMs": self.elapsed_ms,
             "elapsedSeconds": round(self.elapsed_ms / 1000, 2),
             "error": self.error,
+            "cancelRequested": self.cancel_requested,
             "downloadFilename": self.download_name,
         }
         if self.status == "completed":
@@ -206,6 +208,22 @@ def review_status(job_id: str) -> dict[str, Any]:
         return record.to_public()
 
 
+@app.post("/api/review/{job_id}/cancel")
+def cancel_review(job_id: str) -> dict[str, Any]:
+    with JOB_LOCK:
+        record = JOB_STORE.get(job_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Review job not found.")
+
+        if record.status in {"completed", "failed", "cancelled"}:
+            return record.to_public()
+
+        record.cancel_requested = True
+        record.message = "Cancel requested. Waiting for current step to finish."
+        record.updated_at = _now_iso()
+        return record.to_public()
+
+
 @app.get("/api/history")
 def review_history(limit: int = Query(20, ge=1, le=200)) -> dict[str, Any]:
     with JOB_LOCK:
@@ -238,7 +256,6 @@ def download(job_id: str) -> FileResponse:
 
 
 def _run_review_job(job_id: str, provider_config: ProviderRequest, role_prompt: str, format_prompt: str) -> None:
-    _update_job(job_id, status="running", message="Review running")
     started_at = time.perf_counter()
 
     with JOB_LOCK:
@@ -246,7 +263,26 @@ def _run_review_job(job_id: str, provider_config: ProviderRequest, role_prompt: 
     if record is None:
         return
 
+    if record.cancel_requested:
+        _update_job(
+            job_id,
+            status="cancelled",
+            message="Review cancelled",
+            elapsed_ms=0,
+            error="Cancelled by user.",
+        )
+        return
+
+    _update_job(job_id, status="running", message="Review running")
+
+    def is_cancel_requested() -> bool:
+        with JOB_LOCK:
+            latest = JOB_STORE.get(job_id)
+            return bool(latest and latest.cancel_requested)
+
     def on_progress(current: int, total: int) -> None:
+        if is_cancel_requested():
+            raise ReviewCancelled("Review cancelled by user.")
         percent = round((current * 100 / total), 2) if total > 0 else 0.0
         _update_job(
             job_id,
@@ -266,6 +302,7 @@ def _run_review_job(job_id: str, provider_config: ProviderRequest, role_prompt: 
             format_prompt=format_prompt,
             reviewer="AI Reviewer",
             progress_callback=on_progress,
+            cancel_callback=is_cancel_requested,
         )
         elapsed_ms = int((time.perf_counter() - started_at) * 1000)
         _update_job(
@@ -280,9 +317,28 @@ def _run_review_job(job_id: str, provider_config: ProviderRequest, role_prompt: 
             total_paragraphs=result.total_paragraphs,
             elapsed_ms=elapsed_ms,
             error="",
+            cancel_requested=False,
+        )
+    except ReviewCancelled as exc:
+        elapsed_ms = int((time.perf_counter() - started_at) * 1000)
+        _update_job(
+            job_id,
+            status="cancelled",
+            message="Review cancelled",
+            elapsed_ms=elapsed_ms,
+            error=str(exc),
         )
     except ProviderError as exc:
         elapsed_ms = int((time.perf_counter() - started_at) * 1000)
+        if is_cancel_requested():
+            _update_job(
+                job_id,
+                status="cancelled",
+                message="Review cancelled",
+                elapsed_ms=elapsed_ms,
+                error="Review cancelled by user.",
+            )
+            return
         _update_job(
             job_id,
             status="failed",
@@ -292,6 +348,15 @@ def _run_review_job(job_id: str, provider_config: ProviderRequest, role_prompt: 
         )
     except Exception as exc:  # pragma: no cover - defensive catch for runtime worker errors
         elapsed_ms = int((time.perf_counter() - started_at) * 1000)
+        if is_cancel_requested():
+            _update_job(
+                job_id,
+                status="cancelled",
+                message="Review cancelled",
+                elapsed_ms=elapsed_ms,
+                error="Review cancelled by user.",
+            )
+            return
         _update_job(
             job_id,
             status="failed",
